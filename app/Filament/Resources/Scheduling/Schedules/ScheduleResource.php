@@ -7,6 +7,7 @@ use App\Models\Schedule;
 use App\Models\Service;
 use Carbon\CarbonImmutable;
 use Filament\Actions\Action;
+use Filament\Actions\DeleteAction;
 use Filament\Forms\Components\DatePicker;
 use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
@@ -28,6 +29,8 @@ class ScheduleResource extends Resource
     protected static \BackedEnum|string|null $navigationIcon = 'heroicon-o-clock';
     protected static \UnitEnum|string|null $navigationGroup = 'Scheduling';
     protected static ?int $navigationSort = 19;
+
+    protected static ?string $recordTitleAttribute = 'name';
 
     public static function form(Schema $schema): Schema
     {
@@ -281,6 +284,8 @@ class ScheduleResource extends Resource
 
                         redirect(static::getUrl('edit', ['record' => $copy]));
                     }),
+                DeleteAction::make()
+                    ->modalDescription('Deleting this schedule removes its hours and overrides from future availability. Existing appointments are kept.'),
             ])
             // Make row clickable to Edit (avoids missing action classes)
             ->recordUrl(fn ($record) => static::getUrl('edit', ['record' => $record]));
