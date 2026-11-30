@@ -491,6 +491,26 @@ class AppointmentResource extends Resource
                 });
             }
 
+            $hasSharedServices = SchemaFacade::hasColumn('schedules', 'service_slugs');
+            if ($serviceSlug && $hasSharedServices) {
+                $shared = (clone $query)
+                    ->where(function ($q) use ($serviceSlugVariants) {
+                        foreach ($serviceSlugVariants as $variant) {
+                            $q->orWhereJsonContains('service_slugs', $variant);
+                        }
+                    })
+                    ->orderByDesc('id')
+                    ->first();
+
+                if ($shared) {
+                    return $shared;
+                }
+            }
+
+            if ($hasSharedServices) {
+                $query->whereNull('service_slugs');
+            }
+
             if ($serviceSlug && SchemaFacade::hasColumn('schedules', 'service_slug')) {
                 $matched = (clone $query)
                     ->where(function ($q) use ($serviceSlugVariants) {
@@ -735,7 +755,7 @@ class AppointmentResource extends Resource
     /**
      * Helper: Get [windows, blackouts] for a given schedule and date.
      */
-    protected static function appointmentScheduleWindowsForDate(?object $schedule, string $date): array
+    protected static function appointmentScheduleWindowsForDate(?object $schedule, string $date, ?string $serviceSlug = null): array
     {
         if (! $schedule || trim($date) === '') {
             return [];
@@ -825,7 +845,26 @@ class AppointmentResource extends Resource
             'exceptions',
         ]);
 
-        foreach (static::appointmentFlattenScheduleRows($overrides) as $override) {
+        $overrides = static::appointmentFlattenScheduleRows($overrides);
+        if (! empty($schedule->service_slugs)) {
+            $globalOverrides = [];
+            $serviceOverrides = [];
+            foreach ($overrides as $override) {
+                if (! is_array($override) || static::appointmentFirstScheduleValue($override, ['date', 'on', 'day', 'override_date', 'overrideDate']) !== $date) {
+                    continue;
+                }
+
+                $scope = Str::slug($override['service_slug'] ?? '');
+                if ($scope === '') {
+                    $globalOverrides[] = $override;
+                } elseif ($scope === Str::slug($serviceSlug ?? '')) {
+                    $serviceOverrides[] = $override;
+                }
+            }
+            $overrides = $serviceOverrides ?: $globalOverrides;
+        }
+
+        foreach ($overrides as $override) {
             if (! is_array($override)) {
                 continue;
             }
@@ -1052,7 +1091,7 @@ class AppointmentResource extends Resource
         $timezone = static::appointmentScheduleTimezone($schedule);
         $slotMinutes = static::appointmentScheduleSlotMinutes($schedule);
         $capacity = static::appointmentScheduleCapacity($schedule);
-        [$windows, $blackouts] = static::appointmentScheduleWindowsForDate($schedule, $date);
+        [$windows, $blackouts] = static::appointmentScheduleWindowsForDate($schedule, $date, $serviceSlug);
 
         if (empty($windows)) {
             return [];

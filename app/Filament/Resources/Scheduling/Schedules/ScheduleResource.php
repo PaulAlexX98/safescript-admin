@@ -4,8 +4,13 @@ namespace App\Filament\Resources\Scheduling\Schedules;
 
 use App\Filament\Resources\Scheduling\Schedules\Pages as Pages;
 use App\Models\Schedule;
+use App\Models\Service;
+use Carbon\CarbonImmutable;
 use Filament\Actions\Action;
+use Filament\Forms\Components\DatePicker;
+use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
+use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;                                  // v4 forms API
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\Select;
@@ -38,7 +43,8 @@ class ScheduleResource extends Resource
 
         return $schema->schema([
             TextInput::make('name')->label('Schedule name')->required()->maxLength(120),
-            TextInput::make('service_slug')->label('Service key (optional)')->placeholder('e.g. travel-clinic'),
+            static::serviceSelector()
+                ->formatStateUsing(fn (?Schedule $record): array => $record?->selectedServiceSlugs() ?? []),
             TextInput::make('timezone')->default('Europe/London')->required(),
             TextInput::make('slot_minutes')->label('Slot length (minutes)')->numeric()->minValue(5)->default(15)->required(),
             TextInput::make('capacity')->label('Capacity per slot')->numeric()->minValue(1)->default(1)->required(),
@@ -79,22 +85,154 @@ class ScheduleResource extends Resource
 
             Repeater::make('overrides')
                 ->label('Date overrides (holidays, short days, blackouts)')
+                ->defaultItems(0)
+                ->hintAction(static::bulkOverridesAction())
                 ->schema([
-                    TextInput::make('service_slug')
-                        ->label('Service slug (optional)')
-                        ->placeholder('weight-management or travel-clinic')
-                        ->helperText('Leave empty to apply this override globally. Fill to restrict the override to one service.'),
                     TextInput::make('date')->placeholder('YYYY-MM-DD')->rule('date')->required(),
-                    Toggle::make('open')->label('Open?')->default(true),
-                    TextInput::make('start')->label('Start (HH:MM)')->placeholder('10:00'),
-                    TextInput::make('end')->label('End (HH:MM)')->placeholder('16:00'),
-                    TagsInput::make('blackouts')->label('Remove times')->placeholder('Add HH:MM and press Enter'),
-                    TextInput::make('reason')->placeholder('Reason (optional)'),
+                    ...static::overrideSettings(),
                 ])
-                ->addActionLabel('Add override')
+                ->itemLabel(fn (array $state): ?string => filled($state['date'] ?? null)
+                    ? implode(' · ', array_filter([$state['date'], $state['service_slug'] ?? null, $state['reason'] ?? null]))
+                    : null)
+                ->addActionLabel('Add single date')
                 ->columns(3)
                 ->collapsed(),
         ])->columns(1);
+    }
+
+    private static function serviceSelector(): Select
+    {
+        return Select::make('service_slugs')
+            ->label('Services')
+            ->multiple()
+            ->searchable()
+            ->helperText('Select the services that share these hours, or choose Global schedule for the default used across services.')
+            ->options(function (?Schedule $record): array {
+                $options = ['global' => 'Global schedule'] + Service::query()->orderBy('name')->pluck('name', 'slug')->all();
+
+                foreach ($record?->selectedServiceSlugs() ?? [] as $slug) {
+                    $options[$slug] ??= $slug;
+                }
+
+                return $options;
+            })
+            ->rule(fn (): \Closure => function (string $attribute, mixed $value, \Closure $fail): void {
+                if (is_array($value) && count($value) > 1 && in_array('global', $value, true)) {
+                    $fail('Choose either Global schedule or specific services.');
+                }
+            });
+    }
+
+    private static function overrideSettings(): array
+    {
+        return [
+            TextInput::make('service_slug')
+                ->label('Service slug (optional)')
+                ->placeholder('weight-management or travel-clinic')
+                ->helperText('Leave empty to apply this override globally.'),
+            Toggle::make('open')->label('Open?')->default(true),
+            TextInput::make('start')->label('Start (HH:MM)')->placeholder('10:00'),
+            TextInput::make('end')->label('End (HH:MM)')->placeholder('16:00'),
+            TagsInput::make('blackouts')->label('Remove times')->placeholder('Add HH:MM and press Enter'),
+            TextInput::make('reason')->placeholder('Reason (optional)'),
+        ];
+    }
+
+    private static function bulkOverridesAction(): Action
+    {
+        return Action::make('addMultipleOverrideDates')
+            ->label('Add multiple dates')
+            ->icon('heroicon-o-calendar-days')
+            ->modalHeading('Add date overrides')
+            ->modalDescription('Set the hours or closure once, then save the schedule to apply the changes. Existing overrides for the same date and service are kept.')
+            ->modalSubmitActionLabel('Add overrides')
+            ->schema([
+                Select::make('date_selection')
+                    ->label('Dates to override')
+                    ->options(['range' => 'Consecutive dates', 'individual' => 'Individual dates'])
+                    ->default('range')
+                    ->required()
+                    ->live(),
+                DatePicker::make('first_date')
+                    ->label('First date')
+                    ->visible(fn (Get $get): bool => $get('date_selection') === 'range')
+                    ->required(),
+                DatePicker::make('last_date')
+                    ->label('Last date (inclusive)')
+                    ->visible(fn (Get $get): bool => $get('date_selection') === 'range')
+                    ->afterOrEqual('first_date')
+                    ->required(),
+                Repeater::make('dates')
+                    ->label('Dates')
+                    ->simple(DatePicker::make('date')->required())
+                    ->visible(fn (Get $get): bool => $get('date_selection') === 'individual')
+                    ->minItems(1)
+                    ->columns(2)
+                    ->addActionLabel('Add another date'),
+                ...static::overrideSettings(),
+            ])
+            ->action(function (array $data, Repeater $component, Action $action): void {
+                $dates = $data['dates'] ?? [];
+                if ($data['date_selection'] === 'range') {
+                    $firstDate = CarbonImmutable::parse($data['first_date']);
+                    $lastDate = CarbonImmutable::parse($data['last_date']);
+                    if ($firstDate->diffInDays($lastDate) >= 366) {
+                        Notification::make()
+                            ->warning()
+                            ->title('Choose a range of up to 366 days')
+                            ->send();
+                        $action->halt();
+                    }
+
+                    $dates = [];
+                    for ($date = $firstDate; $date <= $lastDate; $date = $date->addDay()) {
+                        $dates[] = $date->toDateString();
+                    }
+                }
+
+                $overrides = $component->getRawState() ?? [];
+                $service = trim($data['service_slug'] ?? '');
+                $existingDates = [];
+                foreach ($overrides as $override) {
+                    if (trim($override['service_slug'] ?? '') === $service) {
+                        $existingDates[$override['date'] ?? ''] = true;
+                    }
+                }
+
+                $settings = [
+                    'service_slug' => $service ?: null,
+                    'open' => $data['open'],
+                    'start' => $data['start'],
+                    'end' => $data['end'],
+                    'blackouts' => $data['blackouts'],
+                    'reason' => $data['reason'],
+                ];
+                $added = 0;
+                $dates = array_unique($dates);
+                foreach ($dates as $date) {
+                    if (isset($existingDates[$date])) {
+                        continue;
+                    }
+
+                    $override = ['date' => $date, ...$settings];
+                    if ($key = $component->generateUuid()) {
+                        $overrides[$key] = $override;
+                    } else {
+                        $overrides[] = $override;
+                    }
+                    $added++;
+                }
+
+                $component->rawState($overrides)->callAfterStateUpdated();
+
+                $skipped = count($dates) - $added;
+                Notification::make()
+                    ->title(trans_choice('{1} :count override added|[0,*] :count overrides added', $added))
+                    ->body($skipped
+                        ? trans_choice('{1} :count existing override kept.|[2,*] :count existing overrides kept.', $skipped)
+                        : null)
+                    ->send();
+            });
     }
 
     public static function table(Table $table): Table
@@ -102,7 +240,11 @@ class ScheduleResource extends Resource
         return $table
             ->columns([
                 Tables\Columns\TextColumn::make('name')->sortable()->searchable(),
-                Tables\Columns\TextColumn::make('service_slug')->label('Service')->toggleable()->searchable(),
+                Tables\Columns\TextColumn::make('service_slug')
+                    ->label('Services')
+                    ->state(fn (Schedule $record): string => implode(', ', $record->selectedServiceSlugs()))
+                    ->toggleable()
+                    ->searchable(['service_slug', 'service_slugs']),
                 Tables\Columns\TextColumn::make('slot_minutes')->label('Slot (min)')->sortable(),
                 Tables\Columns\TextColumn::make('capacity')->label('Cap.')->sortable(),
                 Tables\Columns\TextColumn::make('timezone')->toggleable(),
@@ -116,23 +258,19 @@ class ScheduleResource extends Resource
                     ->color('gray')
                     ->fillForm(fn (Schedule $record): array => [
                         'name' => 'Copy of ' . $record->name,
-                        'service_slug' => $record->service_slug,
+                        'service_slugs' => $record->selectedServiceSlugs(),
                     ])
                     ->schema([
                         TextInput::make('name')
                             ->label('New schedule name')
                             ->required()
                             ->maxLength(120),
-                        TextInput::make('service_slug')
-                            ->label('Service key (optional)')
-                            ->placeholder('e.g. travel-clinic'),
+                        static::serviceSelector(),
                     ])
                     ->action(function (array $data, Schedule $record): void {
                         $copy = $record->replicate();
                         $copy->name = trim($data['name']);
-                        $copy->service_slug = filled($data['service_slug'] ?? null)
-                            ? trim($data['service_slug'])
-                            : null;
+                        $copy->service_slugs = $data['service_slugs'];
                         $copy->save();
 
                         \Filament\Notifications\Notification::make()

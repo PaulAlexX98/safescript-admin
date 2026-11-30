@@ -51,6 +51,7 @@ use Filament\Notifications\Notification;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\ToggleButtons;
 use Filament\Schemas\Components\Utilities\Get;
+use Filament\Facades\Filament;
 
 
 class PendingOrderResource extends Resource
@@ -339,6 +340,66 @@ class PendingOrderResource extends Resource
         return $slug === 'weight-management'
             || str_starts_with($ref, 'PWMN')
             || str_starts_with($ref, 'PWMR');
+    }
+
+    protected static function isWeightManagementReorder(?PendingOrder $record): bool
+    {
+        if (! static::isWeightManagementRecord($record)) {
+            return false;
+        }
+
+        $meta = $record->meta;
+        $type = strtolower(trim((string) (data_get($meta, 'type') ?? data_get($meta, 'mode') ?? data_get($meta, 'flow'))));
+        $path = strtolower((string) (data_get($meta, 'path') ?? data_get($meta, 'source_url') ?? data_get($meta, 'referer')));
+        $reference = strtoupper((string) $record->reference);
+
+        return in_array($type, ['reorder', 'repeat', 're-order', 'repeat-order'], true)
+            || str_contains($path, '/reorder')
+            || preg_match('/^(?:PWMR|PTC[A-Z]*R)[0-9]+$/', $reference) === 1;
+    }
+
+    protected static function recordRepeatScrVerification(PendingOrder $record): void
+    {
+        $user = Filament::auth()->user();
+        abort_unless($user instanceof User && $user->is_staff, 403);
+
+        DB::transaction(function () use ($record, $user): void {
+            $order = static::getEloquentQuery()->lockForUpdate()->find($record->getKey());
+            abort_unless(static::isWeightManagementReorder($order), 404);
+
+            DB::table('repeat_scr_verifications')->insert([
+                'order_id' => $order->getKey(),
+                'pharmacist_user_id' => $user->getKey(),
+                'pharmacist_name' => $user->pharmacist_display_name ?: ($user->name ?: ($user->full_name ?: 'Staff user #' . $user->getKey())),
+                'verified_at' => now('UTC')->toDateTimeString(),
+            ]);
+        });
+
+        Notification::make()->success()->title('Repeat SCR check recorded')->send();
+    }
+
+    protected static function repeatScrVerificationSection(): Section
+    {
+        return Section::make('Repeat SCR verification')
+            ->columnSpanFull()
+            ->visible(fn ($record): bool => static::isWeightManagementReorder($record))
+            ->schema([
+                TextEntry::make('repeat_scr_verification_history')
+                    ->hiddenLabel()
+                    ->placeholder('No repeat SCR check recorded.')
+                    ->listWithLineBreaks()
+                    ->state(fn (PendingOrder $record): array => DB::table('repeat_scr_verifications')
+                        ->where('order_id', $record->getKey())
+                        ->orderByDesc('id')
+                        ->get(['verified_at', 'pharmacist_name'])
+                        ->map(function ($check): string {
+                            $localTime = Carbon::parse($check->verified_at, 'UTC')->setTimezone('Europe/London');
+                            $dateTime = $localTime->format($localTime->isDST() ? 'd M Y, H:i T' : 'd M Y, H:i');
+
+                            return 'SCR done · ' . $dateTime . ' · ' . $check->pharmacist_name;
+                        })
+                        ->all()),
+            ]);
     }
 
     protected static function sixMonthReviewHistoryForPending($record): string
@@ -1897,6 +1958,7 @@ class PendingOrderResource extends Resource
                                     ]),
                                 ]),
                         ]),
+                        static::repeatScrVerificationSection(),
                         Section::make('Admin notes')
                             ->columnSpanFull()
                             ->schema([
@@ -2780,6 +2842,10 @@ class PendingOrderResource extends Resource
                             ->color('gray')
                             ->icon('heroicon-o-check-badge')
                             ->visible(function ($record) {
+                                if (static::isWeightManagementReorder($record)) {
+                                    return true;
+                                }
+
                                 try {
                                     $meta = is_array($record->meta) ? $record->meta : (json_decode($record->meta ?? '[]', true) ?: []);
                                     $slug = data_get($meta, 'service_slug')
@@ -2799,7 +2865,13 @@ class PendingOrderResource extends Resource
                                     return $isNew && !$isReorder;
                                 } catch (\Throwable $e) { return false; }
                             })
-                            ->form([
+                            ->requiresConfirmation(fn ($record): bool => static::isWeightManagementReorder($record))
+                            ->modalHeading(fn ($record): ?string => static::isWeightManagementReorder($record) ? 'Confirm repeat SCR check' : null)
+                            ->modalDescription(fn ($record): ?string => static::isWeightManagementReorder($record)
+                                ? 'Confirm that you’ve checked this patient’s Summary Care Record for this order.'
+                                : null)
+                            ->modalSubmitActionLabel(fn ($record): ?string => static::isWeightManagementReorder($record) ? 'Record check' : null)
+                            ->form(fn ($record): array => static::isWeightManagementReorder($record) ? [] : [
                         Select::make('value')
                             ->label('Set SCR status')
                             ->options([
@@ -2850,6 +2922,12 @@ class PendingOrderResource extends Resource
                             })
                             ])
                             ->action(function (PendingOrder $record, Action $action, array $data) {
+                                if (static::isWeightManagementReorder($record)) {
+                                    static::recordRepeatScrVerification($record);
+
+                                    return;
+                                }
+
                                 $setYes = ($data['value'] ?? null) === 'yes';
 
                                 // Update on PendingOrder
