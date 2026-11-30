@@ -2263,11 +2263,13 @@ class ConsultationFormController extends Controller
         // After successfully completing, attempt to create a Royal Mail Click & Drop order
         try {
             $order = $session->order ?? null;
-            if ($order && app(\App\Services\Shipping\ClickAndDrop::class)->shouldSkipOrder($order)) {
-                \Log::info('clickanddrop.complete.skipped_walk_in', [
+            $skipReason = $order ? app(\App\Services\Shipping\ClickAndDrop::class)->skipReason($order) : null;
+            if ($skipReason !== null) {
+                \Log::info('clickanddrop.complete.skipped', [
                     'session' => $session->id,
                     'order' => $order->getKey(),
                     'reference' => $order->reference,
+                    'reason' => $skipReason,
                 ]);
             } elseif ($order) {
                 \Log::info('clickanddrop.complete.start', [

@@ -21,15 +21,17 @@ class ClickAndDrop
      */
     public function createOrder(object $order, object $patient, array $overrides = []): array
     {
-        if ($this->shouldSkipOrder($order)) {
-            Log::info('clickanddrop.create.skipped_walk_in', [
+        $reason = $this->skipReason($order);
+        if ($reason !== null) {
+            Log::info('clickanddrop.create.skipped', [
                 'order' => data_get($order, 'id'),
                 'reference' => data_get($order, 'reference'),
+                'reason' => $reason,
             ]);
 
             return [
                 'skipped' => true,
-                'reason' => 'walk_in',
+                'reason' => $reason,
                 'request' => [],
                 'response' => [],
                 'label_paths' => [],
@@ -277,13 +279,29 @@ class ClickAndDrop
      */
     public function shouldSkipOrder(object $order): bool
     {
+        return $this->skipReason($order) !== null;
+    }
+
+    public function skipReason(object $order): ?string
+    {
+        $meta = data_get($order, 'meta');
+        if (is_string($meta)) {
+            $meta = json_decode($meta, true);
+        }
+        $meta = is_array($meta) ? $meta : [];
+
+        if ($this->isWalkIn($order, $meta)) {
+            return 'walk_in';
+        }
+
+        return $this->containsMounjaro($order, $meta) ? 'mounjaro' : null;
+    }
+
+    private function isWalkIn(object $order, array $meta): bool
+    {
         if (method_exists($order, 'isWalkIn')) {
             return (bool) $order->isWalkIn();
         }
-
-        $meta = is_array(data_get($order, 'meta'))
-            ? data_get($order, 'meta')
-            : (json_decode((string) data_get($order, 'meta', '[]'), true) ?: []);
 
         $source = strtolower(trim((string) (
             data_get($order, 'source')
@@ -305,6 +323,57 @@ class ClickAndDrop
                 is_string($flag)
                 && in_array(strtolower(trim($flag)), ['1', 'true', 'yes'], true)
             );
+    }
+
+    private function containsMounjaro(object $order, array $meta): bool
+    {
+        foreach (['items', 'products', 'lines', 'line_items', 'cart.items', 'order.items', 'order.products'] as $path) {
+            $items = data_get($meta, $path);
+            if (is_string($items)) {
+                $items = json_decode($items, true) ?? $items;
+            }
+            if ($this->isMounjaroItem($items)) {
+                return true;
+            }
+            if (is_array($items)) {
+                foreach ($items as $item) {
+                    if ($this->isMounjaroItem($item)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return $this->isMounjaroItem(data_get($meta, 'selectedProduct'))
+            || $this->isMounjaroItem(data_get($meta, 'selected_product'))
+            || $this->isMounjaroItem(data_get($meta, 'product'))
+            || $this->isMounjaroItem(data_get($meta, 'product_slug'))
+            || $this->isMounjaroItem(data_get($meta, 'product_name'))
+            || $this->isMounjaroItem(data_get($order, 'product_slug'))
+            || $this->isMounjaroItem(data_get($order, 'product_name'));
+    }
+
+    private function isMounjaroItem(mixed $item): bool
+    {
+        $identifiers = is_array($item)
+            ? array_map(fn (string $field) => data_get($item, $field), [
+                'slug', 'sku', 'name', 'title', 'product_slug', 'product_name', 'product.slug', 'product.name',
+            ])
+            : [$item];
+
+        foreach ($identifiers as $identifier) {
+            if (! is_string($identifier)) {
+                continue;
+            }
+
+            $identifier = trim($identifier);
+            if (preg_match('/^(?:mounjaro|tirzepatide)(?:\\b|_)/i', $identifier)
+                || str_starts_with(strtolower($identifier), 'maintenance-plans-mounjaro-only-')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

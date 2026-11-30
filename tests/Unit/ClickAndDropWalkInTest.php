@@ -78,6 +78,44 @@ class ClickAndDropWalkInTest extends TestCase
         $this->assertTrue($service->shouldSkipOrder($walkInOrder));
     }
 
+    public function test_approved_order_with_mounjaro_among_multiple_items_sends_no_request(): void
+    {
+        Http::fake();
+
+        $order = (new ApprovedOrder())->forceFill([
+            'reference' => 'PWMR654321',
+            'meta' => [
+                'source' => 'website',
+                'products' => [
+                    ['name' => 'Wegovy (Semaglutide)'],
+                    ['slug' => 'mounjaro-tirzepatide'],
+                ],
+            ],
+        ]);
+
+        $result = app(ClickAndDrop::class)->createOrder($order, (object) []);
+
+        $this->assertTrue($result['skipped']);
+        $this->assertSame('mounjaro', $result['reason']);
+        Http::assertNothingSent();
+    }
+
+    public function test_legacy_mounjaro_selection_sends_no_request(): void
+    {
+        Http::fake();
+
+        $order = new Order([
+            'reference' => 'PWMR654321',
+            'meta' => ['selectedProduct' => ['name' => 'Mounjaro (Tirzepatide)']],
+        ]);
+
+        $result = app(ClickAndDrop::class)->createOrder($order, (object) []);
+
+        $this->assertTrue($result['skipped']);
+        $this->assertSame('mounjaro', $result['reason']);
+        Http::assertNothingSent();
+    }
+
     public function test_delivery_order_still_sends_a_click_and_drop_request(): void
     {
         Http::fake([
@@ -89,7 +127,11 @@ class ClickAndDropWalkInTest extends TestCase
         $order = (object) [
             'id' => 123,
             'reference' => 'PWMR654321',
-            'meta' => ['source' => 'website'],
+            'meta' => [
+                'source' => 'website',
+                'items' => [['name' => 'Wegovy (Semaglutide)']],
+                'notes' => 'Previously used Mounjaro.',
+            ],
             'created_at' => now(),
             'user' => (object) [
                 'shipping_address1' => '1 Test Street',

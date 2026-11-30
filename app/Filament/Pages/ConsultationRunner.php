@@ -349,11 +349,16 @@ class ConsultationRunner extends Page
             || strtolower((string) data_get($orderMetaForWalkInCheck, 'payment_status_label')) === 'paid at pharmacy'
             || strtolower((string) ($this->order?->payment_status ?? '')) === 'paid at pharmacy';
 
-        if ($isWalkInOrder) {
-            \Log::info('clickanddrop.livewire.skipped_walk_in', [
+        $skipReason = $isWalkInOrder
+            ? 'walk_in'
+            : ($this->order ? app(ClickAndDrop::class)->skipReason($this->order) : null);
+
+        if ($skipReason !== null) {
+            \Log::info('clickanddrop.livewire.skipped', [
                 'session' => $this->session->id ?? null,
                 'order_id' => $this->order?->id,
                 'reference' => $this->order?->reference,
+                'reason' => $skipReason,
                 'payment_status' => $this->order?->payment_status,
                 'meta_source' => data_get($orderMetaForWalkInCheck, 'source'),
                 'meta_appointment_type' => data_get($orderMetaForWalkInCheck, 'appointment_type'),
@@ -365,7 +370,9 @@ class ConsultationRunner extends Page
             Notification::make()
                 ->success()
                 ->title('Consultation completed')
-                ->body('Walk-in order was not sent to Royal Mail Click & Drop.')
+                ->body($skipReason === 'mounjaro'
+                    ? 'Mounjaro order was not sent to Royal Mail Click & Drop.'
+                    : 'Walk-in order was not sent to Royal Mail Click & Drop.')
                 ->send();
         } else
         try {
@@ -431,7 +438,7 @@ class ConsultationRunner extends Page
                 'ship_override' => $ship,
             ]);
 
-            $out = app(\App\Services\Shipping\ClickAndDrop::class)->createOrder(
+            $out = app(ClickAndDrop::class)->createOrder(
                 $this->order,
                 $patientObj,
                 [
