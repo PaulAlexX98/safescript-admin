@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Storage;
 
 class ConsultationPdfController extends Controller
 {
-    protected function baseData(ConsultationSession $session): array
+    protected function baseData(ConsultationSession $session, bool $homeAddressOnly = false): array
     {
         $order = Order::query()
             ->with('patient')
@@ -64,10 +64,7 @@ class ConsultationPdfController extends Controller
         $email = $patientModel?->email ?? ($meta['email'] ?? $meta['contact_email'] ?? null);
         $phone = $patientModel?->phone ?? ($meta['phone'] ?? $meta['mobile'] ?? $meta['contact_phone'] ?? null);
 
-        // Address (prefer shipping recipient address; then Patient model; then patient_snapshot; then meta/session)
-        $ship = data_get($meta, 'shipping.request.items.0.recipient.address', []);
-
-        $shipFullName = data_get($ship, 'fullName');
+        $ship = $homeAddressOnly ? [] : data_get($meta, 'shipping.request.items.0.recipient.address', []);
         $shipAddr1    = data_get($ship, 'addressLine1') ?? data_get($ship, 'address_line1') ?? data_get($ship, 'line1');
         $shipAddr2    = data_get($ship, 'addressLine2') ?? data_get($ship, 'address_line2') ?? data_get($ship, 'line2');
         $shipCity     = data_get($ship, 'city');
@@ -129,6 +126,10 @@ class ConsultationPdfController extends Controller
             ->filter(fn ($v) => trim((string) $v) !== '')
             ->values()
             ->all();
+
+        if ($homeAddressOnly) {
+            $addressParts = $this->addressParts($order?->user) ?: $addressParts;
+        }
 
         $address = trim(implode(', ', $addressParts));
         $addressMultiline = trim(implode("\n", $addressParts));
@@ -216,9 +217,90 @@ class ConsultationPdfController extends Controller
         ];
     }
 
+    private function withShippingAddress(array $data): array
+    {
+        $order = $data['order'];
+        $meta = $data['meta'];
+        $shippingFields = static fn ($source): array => [
+            'address1' => data_get($source, 'shipping_address1') ?? data_get($source, 'shipping_address_1') ?? data_get($source, 'shipping_line1'),
+            'address2' => data_get($source, 'shipping_address2') ?? data_get($source, 'shipping_address_2') ?? data_get($source, 'shipping_line2'),
+            'city' => data_get($source, 'shipping_city') ?? data_get($source, 'shipping_town'),
+            'county' => data_get($source, 'shipping_county'),
+            'postcode' => data_get($source, 'shipping_postcode') ?? data_get($source, 'shipping_post_code') ?? data_get($source, 'shipping_postal_code'),
+            'country' => data_get($source, 'shipping_country') ?? data_get($source, 'shipping_country_code'),
+        ];
+
+        $candidates = [
+            $order?->shipping_address,
+            data_get($meta, 'shipping_address'),
+            data_get($meta, 'shippingAddress'),
+            data_get($meta, 'shipping.address'),
+            data_get($meta, 'shipping'),
+            data_get($meta, 'deliveryAddress'),
+            data_get($meta, 'patient.shipping_address'),
+            data_get($meta, 'patient.shipping'),
+            $shippingFields($meta),
+            $shippingFields(data_get($meta, 'patient')),
+            data_get($meta, 'shipping.request.items.0.recipient.address'),
+        ];
+
+        $parts = [];
+        foreach ($candidates as $candidate) {
+            if ($parts = $this->addressParts($candidate)) {
+                break;
+            }
+        }
+
+        $parts = $parts ?: $this->addressParts($shippingFields($order?->user));
+        if ($parts) {
+            $data['patient']['address'] = implode(', ', $parts);
+            $data['patient']['address_multiline'] = implode("\n", $parts);
+            $data['patient']['address_parts'] = $parts;
+        }
+
+        return $data;
+    }
+
+    private function addressParts(mixed $address): array
+    {
+        if (is_string($address)) {
+            $address = json_decode($address, true);
+        }
+
+        $pick = static function (array $keys) use ($address): ?string {
+            foreach ($keys as $key) {
+                $value = data_get($address, $key);
+                if (is_string($value) && trim($value) !== '') {
+                    return trim($value);
+                }
+            }
+
+            return null;
+        };
+
+        $line1 = $pick(['address1', 'address_1', 'address_line1', 'address_line_1', 'addressLine1', 'line1', 'line_1']);
+        if (! $line1) {
+            return [];
+        }
+
+        $country = $pick(['country', 'country_name', 'countryName', 'country_code', 'countryCode']);
+        if (in_array(strtoupper($country ?? ''), ['GB', 'UK'], true)) {
+            $country = 'United Kingdom';
+        }
+
+        return array_values(array_filter([
+            $line1,
+            $pick(['address2', 'address_2', 'address_line2', 'address_line_2', 'addressLine2', 'line2', 'line_2']),
+            $pick(['city', 'town']),
+            $pick(['county', 'state', 'region']),
+            $pick(['postcode', 'post_code', 'postCode', 'postal_code', 'postalCode', 'zip', 'zip_code']),
+            $country,
+        ]));
+    }
+
     public function generateAndStorePdfs(ConsultationSession $session): array
     {
-        $data = $this->baseData($session);
+        $data = $this->baseData($session, homeAddressOnly: true);
 
         /** @var \App\Models\Order|null $order */
         $order = $data['order'] ?? null;
@@ -262,7 +344,8 @@ class ConsultationPdfController extends Controller
 
         foreach ($pdfConfigs as $cfg) {
             try {
-                $pdf = Pdf::loadView($cfg['view'], $data)->setPaper('a4');
+                $viewData = $cfg['key'] === 'record_of_supply' ? $this->withShippingAddress($data) : $data;
+                $pdf = Pdf::loadView($cfg['view'], $viewData)->setPaper('a4');
 
                 $relativePath = $dir . '/' . $cfg['filename'];
 
@@ -299,7 +382,7 @@ class ConsultationPdfController extends Controller
 
     public function ros(ConsultationSession $session)
     {
-        $data = $this->baseData($session);
+        $data = $this->withShippingAddress($this->baseData($session));
         return Pdf::loadView('pdf.record-of-supply', $data)
             ->setPaper('a4')
             ->download("{$data['ref']}_supply.pdf");
@@ -307,21 +390,21 @@ class ConsultationPdfController extends Controller
 
     public function invoice(ConsultationSession $session)
     {
-        $data = $this->baseData($session);
+        $data = $this->baseData($session, homeAddressOnly: true);
         return Pdf::loadView('pdf.invoice', $data)
             ->setPaper('a4')
             ->download("{$data['ref']}_invoice.pdf");
     }
     public function pre(ConsultationSession $session)
     {
-        $data = $this->baseData($session);
+        $data = $this->withShippingAddress($this->baseData($session));
         return Pdf::loadView('pdf.private-prescription', $data)
             ->setPaper('a4')
             ->download("{$data['ref']}_private-prescription.pdf");
     }
     public function prePatient(ConsultationSession $session)
     {
-        $data = $this->baseData($session);
+        $data = $this->withShippingAddress($this->baseData($session));
         return Pdf::loadView('pdf.private-prescription-for-patients', $data)
             ->setPaper('a4')
             ->download("{$data['ref']}_private-prescription-patient.pdf");
@@ -329,7 +412,7 @@ class ConsultationPdfController extends Controller
     
     public function notificationOfTreatmentIssued(ConsultationSession $session)
     {
-        $data = $this->baseData($session);
+        $data = $this->baseData($session, homeAddressOnly: true);
         return Pdf::loadView('pdf.notification-of-treatment', $data)
             ->setPaper('a4')
             ->download("{$data['ref']}_notification-of-treatment-issued.pdf");

@@ -284,6 +284,6 @@
   @endif
 </div>
 <p style="font-size:12px; line-height:1.6; margin-top:8px;">
-  {{ $phName ?: ($pharmacist['name'] ?? '____________________________') }}<br>
+  {{ ($phName ?? null) ?: ($pharmacist['name'] ?? '____________________________') }}<br>
   @if(!empty($gphc)) GPHC Number {{ $gphc }} @endif
 </p>
