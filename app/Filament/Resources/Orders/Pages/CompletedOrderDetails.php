@@ -6,6 +6,7 @@ use Filament\Actions\ActionGroup;
 use Filament\Actions\Action;
 use Throwable;
 use Carbon\Carbon;
+use App\Filament\Resources\GpContacts\GpContactResource;
 use App\Filament\Resources\Orders\CompletedOrderResource;
 use App\Models\ConsultationFormResponse;
 use App\Models\ConsultationSession;
@@ -1023,6 +1024,12 @@ class CompletedOrderDetails extends ViewRecord
                     ->url('https://servicefinder.nhs.uk/location')
                     ->openUrlInNewTab(),
 
+                Action::make('open_gp_directory')
+                    ->label('GP Directory')
+                    ->icon('heroicon-o-building-office')
+                    ->url(fn (): string => GpContactResource::getUrl('index'))
+                    ->visible(fn (): bool => GpContactResource::canAccess()),
+
                 Action::make('assign_gp_email')
                     ->label('Assign GP Email')
                     ->icon('heroicon-o-at-symbol')
@@ -1042,8 +1049,9 @@ class CompletedOrderDetails extends ViewRecord
                         Textarea::make('gp_address')
                             ->label('GP Address')
                             ->rows(4)
-                            ->disabled()
-                            ->dehydrated(false),
+                            ->disabled(fn (): bool => filled($this->gpAddressForRecord($this->record)))
+                            ->required()
+                            ->maxLength(1000),
                         TextInput::make('gp_email')
                             ->label('GP Email')
                             ->email()
@@ -1052,29 +1060,37 @@ class CompletedOrderDetails extends ViewRecord
                     ])
                     ->action(function (array $data): void {
                         $user = $this->record?->user;
-                        $address = trim((string) ($this->gpAddressForRecord($this->record) ?? ''));
+                        $recordedAddress = $this->gpAddressForRecord($this->record);
+                        $address = trim($recordedAddress ?? (string) ($data['gp_address'] ?? ''));
                         $email = strtolower(trim((string) ($data['gp_email'] ?? '')));
+                        $normalizedAddress = GpContact::normalizeAddress($address);
 
-                        if ($address === '') {
-                            Notification::make()->danger()->title('No GP address is recorded')->send();
+                        if ($normalizedAddress === '') {
+                            Notification::make()->danger()->title('Enter a GP surgery address')->send();
                             return;
                         }
 
-                        GpContact::query()->updateOrCreate(
-                            ['address_hash' => GpContact::hashAddress($address)],
-                            [
-                                'gp_address' => $address,
-                                'normalized_address' => GpContact::normalizeAddress($address),
-                                'email' => $email,
-                                'assigned_by' => auth()->id(),
-                            ],
-                        );
+                        $this->record->getConnection()->transaction(function () use ($user, $address, $normalizedAddress, $email, $recordedAddress): void {
+                            GpContact::query()->updateOrCreate(
+                                ['address_hash' => GpContact::hashAddress($address)],
+                                [
+                                    'gp_address' => $address,
+                                    'normalized_address' => $normalizedAddress,
+                                    'email' => $email,
+                                    'assigned_by' => auth()->id(),
+                                ],
+                            );
 
-                        if ($user) {
-                            $user->gp_surgery = $address;
-                            $user->gp_email = $email;
-                            $user->save();
-                        }
+                            if ($user) {
+                                $user->gp_surgery = $address;
+                                $user->gp_email = $email;
+                                $user->save();
+                            } elseif ($recordedAddress === null) {
+                                $meta = $this->record->meta ?? [];
+                                $meta['gp_surgery'] = $address;
+                                $this->record->update(['meta' => $meta]);
+                            }
+                        });
 
                         $this->gpDetailsCache = [];
 
@@ -1173,8 +1189,7 @@ class CompletedOrderDetails extends ViewRecord
                 ->label('GP Communication')
                 ->icon('heroicon-o-building-office-2')
                 ->color('gray')
-                ->button()
-                ->visible(fn () => filled($this->gpAddressForRecord($this->record))),
+                ->button(),
 
             Action::make('email_people')
                 ->label('Email People')

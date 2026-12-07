@@ -73,11 +73,13 @@ class GpTreatmentNotification
         return true;
     }
 
-    public function recipientFor(Order $order): ?string
+    public function recipientFor(Order $order, ?array $directoryEmails = null): ?string
     {
         $user = $order->user;
         $address = trim((string) ($user?->gp_surgery ?? ''));
-        $email = $address !== '' ? GpContact::emailForAddress($address) : null;
+        $email = $directoryEmails === null
+            ? GpContact::emailForAddress($address)
+            : ($directoryEmails[GpContact::hashAddress($address)] ?? null);
         $email ??= $user?->gp_email;
 
         return filled($email) ? strtolower(trim((string) $email)) : null;
