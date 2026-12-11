@@ -3405,6 +3405,12 @@ public static function appointmentSlotHasCapacityForStartAt(?string $startAtUtc,
                 }
             }
 
+            $zoomAppointmentId = is_array($meta) ? Arr::get($meta, 'zoom.appointment_id') : null;
+            if ($orderLike && (data_get($meta, 'checkout_appointment_review')
+                || (is_numeric($zoomAppointmentId) && (int) $zoomAppointmentId !== (int) $record->getKey()))) {
+                return null;
+            }
+
             if (is_array($meta)) {
                 $url =
                     Arr::get($meta, 'zoomInfo.start_url') ??

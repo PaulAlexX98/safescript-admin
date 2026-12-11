@@ -9,8 +9,10 @@ use Carbon\CarbonImmutable;
 use Filament\Actions\Action;
 use Filament\Actions\DeleteAction;
 use Filament\Forms\Components\DatePicker;
+use Filament\Forms\Components\ToggleButtons;
 use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
+use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;                                  // v4 forms API
 use Filament\Forms\Components\TextInput;
@@ -88,10 +90,11 @@ class ScheduleResource extends Resource
 
             Repeater::make('overrides')
                 ->label('Date overrides (holidays, short days, blackouts)')
+                ->helperText('Only today and upcoming dates are shown. Past overrides are kept in the schedule history.')
                 ->defaultItems(0)
                 ->hintAction(static::bulkOverridesAction())
                 ->schema([
-                    TextInput::make('date')->placeholder('YYYY-MM-DD')->rule('date')->required(),
+                    DatePicker::make('date')->required(),
                     ...static::overrideSettings(),
                 ])
                 ->itemLabel(fn (array $state): ?string => filled($state['date'] ?? null)
@@ -147,32 +150,32 @@ class ScheduleResource extends Resource
             ->label('Add multiple dates')
             ->icon('heroicon-o-calendar-days')
             ->modalHeading('Add date overrides')
-            ->modalDescription('Set the hours or closure once, then save the schedule to apply the changes. Existing overrides for the same date and service are kept.')
+            ->modalDescription('Apply the same settings to each selected date. Existing overrides for those dates and services are kept. Save the schedule to apply changes.')
             ->modalSubmitActionLabel('Add overrides')
             ->schema([
-                Select::make('date_selection')
+                ToggleButtons::make('date_selection')
                     ->label('Dates to override')
-                    ->options(['range' => 'Consecutive dates', 'individual' => 'Individual dates'])
-                    ->default('range')
+                    ->options(['individual' => 'Individual dates', 'range' => 'Date range'])
+                    ->inline()
+                    ->default('individual')
                     ->required()
                     ->live(),
-                DatePicker::make('first_date')
-                    ->label('First date')
+                Grid::make(2)
                     ->visible(fn (Get $get): bool => $get('date_selection') === 'range')
-                    ->required(),
-                DatePicker::make('last_date')
-                    ->label('Last date (inclusive)')
-                    ->visible(fn (Get $get): bool => $get('date_selection') === 'range')
-                    ->afterOrEqual('first_date')
-                    ->required(),
+                    ->schema([
+                        DatePicker::make('first_date')->label('First date')->required(),
+                        DatePicker::make('last_date')->label('Last date (inclusive)')->afterOrEqual('first_date')->required(),
+                    ]),
                 Repeater::make('dates')
                     ->label('Dates')
                     ->simple(DatePicker::make('date')->required())
                     ->visible(fn (Get $get): bool => $get('date_selection') === 'individual')
                     ->minItems(1)
-                    ->columns(2)
+                    ->maxItems(366)
+                    ->reorderable(false)
+                    ->grid(['sm' => 2, 'lg' => 3])
                     ->addActionLabel('Add another date'),
-                ...static::overrideSettings(),
+                Grid::make(2)->schema(static::overrideSettings()),
             ])
             ->action(function (array $data, Repeater $component, Action $action): void {
                 $dates = $data['dates'] ?? [];

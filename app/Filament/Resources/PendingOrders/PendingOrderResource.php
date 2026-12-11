@@ -2,6 +2,8 @@
 
 namespace App\Filament\Resources\PendingOrders;
 
+use App\Filament\Resources\Orders\OrderDiscountRow;
+
 use Carbon\Carbon;
 use Throwable;
 use Illuminate\Support\Collection;
@@ -934,6 +936,9 @@ class PendingOrderResource extends Resource
                 
                 TextColumn::make('reference')
                     ->label('Ref')
+                    ->description(fn ($record) => data_get($record->meta, 'checkout_appointment_review')
+                        ? 'Payment received · appointment needs review'
+                        : null)
                     ->searchable()
                     ->sortable()
                     ->copyable()
@@ -2590,6 +2595,7 @@ class PendingOrderResource extends Resource
                                         ]),
                                     ])
                                     ->columnSpanFull(),
+                                OrderDiscountRow::make(),
                                 Grid::make(12)
                                     ->columnSpanFull()
                                     ->schema([
@@ -3434,111 +3440,46 @@ class PendingOrderResource extends Resource
                                 } catch (Throwable $e) {
                                     // swallow
                                 }
-                                // After syncing the Order, approve or create the matching appointment so it only shows once approved
+                                // Clinical approval updates the confirmed booking only.
+                                // A paid order flagged for review needs a deliberate rebooking.
                                 try {
-                                    $meta = is_array($record->meta) ? $record->meta : (json_decode($record->meta ?? '[]', true) ?: []);
-
-                                    // Extract appointment window from meta
-                                    $start = data_get($meta, 'appointment_start_at')
-                                        ?? data_get($meta, 'appointment.start_at')
-                                        ?? data_get($meta, 'appointment_at')
-                                        ?? data_get($meta, 'booking.start_at');
-
-                                    $end = data_get($meta, 'appointment_end_at')
-                                        ?? data_get($meta, 'appointment.end_at')
-                                        ?? data_get($meta, 'booking.end_at');
-
-                                    // Build candidate service slugs
-                                    $serviceCandidates = [];
-                                    $sid = data_get($meta, 'consultation_session_id')
-                                        ?? data_get($meta, 'consultation.sessionId');
-                                    if ($sid) {
-                                        $slug = DB::table('consultation_sessions')
-                                            ->where('id', $sid)
-                                            ->value('service_slug');
-                                        if (is_string($slug) && $slug !== '') {
-                                            $serviceCandidates[] = $slug;
+                                    $meta = $record->fresh()?->meta ?? [];
+                                    if (! data_get($meta, 'checkout_appointment_review') && DBSchema::hasTable('appointments')) {
+                                        $columns = array_flip(DBSchema::getColumnListing('appointments'));
+                                        $linked = \App\Models\Appointment::query()
+                                            ->where(function (Builder $query) use ($record, $columns): void {
+                                                if (isset($columns['order_id'])) {
+                                                    $query->where('order_id', $record->getKey());
+                                                }
+                                                if (isset($columns['order_reference'])) {
+                                                    $query->orWhere(fn (Builder $ref) => $ref->where('order_reference', $record->reference)
+                                                        ->when(isset($columns['order_id']), fn (Builder $ref) => $ref->whereNull('order_id')));
+                                                }
+                                                if (! isset($columns['order_id']) && ! isset($columns['order_reference'])) {
+                                                    $query->whereRaw('1 = 0');
+                                                }
+                                            })
+                                            ->whereIn('status', ['booked', 'approved']);
+                                        $id = data_get($meta, 'checkout_appointment_id');
+                                        if (is_numeric($id)) {
+                                            $linked->whereKey((int) $id);
                                         }
-                                    }
-                                    foreach (['service_slug','service','serviceName','title','treatment'] as $k) {
-                                        $v = data_get($meta, $k);
-                                        if (is_string($v) && $v !== '') {
-                                            $serviceCandidates[] = \Illuminate\Support\Str::slug($v);
+                                        $matches = (clone $linked)->limit(2)->pluck('id');
+                                        if ($matches->count() === 1) {
+                                            $linked->whereKey($matches->first())->update(array_intersect_key([
+                                                'status' => 'approved',
+                                                'booking_status' => 'approved',
+                                                'is_visible' => 1,
+                                                'visible' => 1,
+                                                'updated_at' => now(),
+                                            ], $columns));
                                         }
-                                    }
-                                    $serviceCandidates = array_values(array_unique(array_filter($serviceCandidates)));
-
-                                    $startAt = null;
-                                    $endAt = null;
-                                    try { if ($start) { $startAt = Carbon::parse($start); } } catch (Throwable $e) { $startAt = null; }
-                                    try { if ($end)   { $endAt   = Carbon::parse($end);   } } catch (Throwable $e) { $endAt = null; }
-
-                                    // First try a direct match via order_reference if the column exists
-                                    $updatedAny = false;
-                                    if (DBSchema::hasColumn('appointments', 'order_reference')) {
-                                        $rows = DB::table('appointments')->where('order_reference', $record->reference)->get();
-                                        if ($rows->count() > 0) {
-                                            $update = [];
-                                            if (DBSchema::hasColumn('appointments', 'status'))         $update['status'] = 'approved';
-                                            if (DBSchema::hasColumn('appointments', 'booking_status')) $update['booking_status'] = 'approved';
-                                            if (DBSchema::hasColumn('appointments', 'is_visible'))     $update['is_visible'] = 1;
-                                            if (DBSchema::hasColumn('appointments', 'visible'))        $update['visible'] = 1;
-                                            if (DBSchema::hasColumn('appointments', 'updated_at'))     $update['updated_at'] = now();
-
-                                            DB::table('appointments')->where('order_reference', $record->reference)->update($update);
-                                            $updatedAny = true;
-                                        }
-                                    }
-
-                                    // Otherwise, match by service and near start time
-                                    if (!$updatedAny && !empty($serviceCandidates) && $startAt) {
-                                        $q = DB::table('appointments')->whereIn('service', $serviceCandidates);
-                                        // Match a 30-minute window to be resilient to seconds
-                                        $q->whereBetween('start_at', [
-                                            $startAt->copy()->subMinutes(30),
-                                            $startAt->copy()->addMinutes(30),
-                                        ]);
-                                        $rows = $q->get();
-                                        if ($rows->count() > 0) {
-                                            $update = [];
-                                            if (DBSchema::hasColumn('appointments', 'status'))         $update['status'] = 'approved';
-                                            if (DBSchema::hasColumn('appointments', 'booking_status')) $update['booking_status'] = 'approved';
-                                            if (DBSchema::hasColumn('appointments', 'is_visible'))     $update['is_visible'] = 1;
-                                            if (DBSchema::hasColumn('appointments', 'visible'))        $update['visible'] = 1;
-                                            if (DBSchema::hasColumn('appointments', 'order_reference')) $update['order_reference'] = $record->reference;
-                                            if (DBSchema::hasColumn('appointments', 'user_id') && isset($record->user_id)) $update['user_id'] = $record->user_id;
-                                            if (DBSchema::hasColumn('appointments', 'updated_at'))     $update['updated_at'] = now();
-
-                                            DB::table('appointments')
-                                                ->whereIn('service', $serviceCandidates)
-                                                ->whereBetween('start_at', [
-                                                    $startAt->copy()->subMinutes(30),
-                                                    $startAt->copy()->addMinutes(30),
-                                                ])
-                                                ->update($update);
-                                            $updatedAny = true;
-                                        }
-                                    }
-
-                                    // If nothing matched, create a row so it appears only post-approval
-                                    if (!$updatedAny && ($startAt || !empty($serviceCandidates))) {
-                                        $insert = [];
-                                        $insert['service']  = $serviceCandidates[0] ?? (\Illuminate\Support\Str::slug((string) (data_get($meta, 'service') ?? data_get($meta, 'serviceName') ?? data_get($meta, 'title') ?? data_get($meta, 'treatment') ?? 'service')));
-                                        if ($startAt) $insert['start_at'] = $startAt->toDateTimeString();
-                                        if ($endAt)   $insert['end_at']   = $endAt->toDateTimeString();
-                                        if (DBSchema::hasColumn('appointments', 'status'))         $insert['status'] = 'approved';
-                                        if (DBSchema::hasColumn('appointments', 'booking_status')) $insert['booking_status'] = 'approved';
-                                        if (DBSchema::hasColumn('appointments', 'is_visible'))     $insert['is_visible'] = 1;
-                                        if (DBSchema::hasColumn('appointments', 'visible'))        $insert['visible'] = 1;
-                                        if (DBSchema::hasColumn('appointments', 'order_reference')) $insert['order_reference'] = $record->reference;
-                                        if (DBSchema::hasColumn('appointments', 'user_id') && isset($record->user_id)) $insert['user_id'] = $record->user_id;
-                                        if (DBSchema::hasColumn('appointments', 'created_at'))     $insert['created_at'] = now();
-                                        if (DBSchema::hasColumn('appointments', 'updated_at'))     $insert['updated_at'] = now();
-
-                                        DB::table('appointments')->insert($insert);
                                     }
                                 } catch (Throwable $e) {
-                                    // swallow
+                                    \Log::warning('appointment.approval_sync_failed', [
+                                        'order_id' => $record->getKey(),
+                                        'error' => $e->getMessage(),
+                                    ]);
                                 }
                                 $action->success();
                                 $action->getLivewire()->dispatch('$refresh');

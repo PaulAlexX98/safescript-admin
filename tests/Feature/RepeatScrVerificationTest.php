@@ -37,7 +37,14 @@ class RepeatScrVerificationTest extends TestCase
             'reference' => 'PWMR12345678',
             'status' => 'pending',
             'payment_status' => 'paid',
-            'meta' => ['service_slug' => 'weight-management', 'type' => 'reorder', 'scr_verified' => true],
+            'meta' => [
+                'service_slug' => 'weight-management',
+                'type' => 'reorder',
+                'scr_verified' => true,
+                'items' => [['name' => 'Test treatment', 'qty' => 1, 'totalMinor' => 28499]],
+                'totalMinor' => 27499,
+                'checkout_discount' => ['code' => 'NEWYEAR10', 'subtotal_minor' => 28499, 'discount_minor' => 1000, 'total_minor' => 27499],
+            ],
         ]);
         $newOrder = PendingOrder::forceCreate([
             'reference' => 'PWMN12345678',
@@ -50,9 +57,10 @@ class RepeatScrVerificationTest extends TestCase
         $scrCheck = TestAction::make('setScrVerified');
 
         $this->actingAs($staff);
-        Livewire::test(ListPendingOrders::class)
-            ->mountAction(TestAction::make('viewOrder')->table($newOrder))
-            ->assertActionEnabled($scrCheck)
+        $newOrderPage = Livewire::test(ListPendingOrders::class)
+            ->mountAction(TestAction::make('viewOrder')->table($newOrder));
+        $this->assertStringNotContainsString('checkout_discount_label', $newOrderPage->effects['partials']['action-modals']);
+        $newOrderPage->assertActionEnabled($scrCheck)
             ->callAction($scrCheck, data: ['value' => 'yes'])
             ->assertHasNoErrors();
         $this->assertTrue($newOrder->fresh()->meta['scr_verified']);
@@ -61,7 +69,12 @@ class RepeatScrVerificationTest extends TestCase
         $this->travelTo(now('UTC')->setDate(2026, 7, 10)->setTime(8, 15));
         $page = Livewire::test(ListPendingOrders::class)
             ->mountAction($view);
-        $this->assertStringContainsString('No repeat SCR check recorded.', $page->effects['partials']['action-modals']);
+        $modal = $page->effects['partials']['action-modals'];
+        $this->assertStringContainsString('No repeat SCR check recorded.', $modal);
+        $this->assertStringContainsString('£284.99', $modal);
+        $this->assertStringContainsString('Discount (NEWYEAR10)', $modal);
+        $this->assertStringContainsString('−£10.00', $modal);
+        $this->assertStringContainsString('£274.99', $modal);
 
         $page->assertActionEnabled($scrCheck)->mountAction($scrCheck);
         $this->assertSame('Confirm repeat SCR check', $page->instance()->getMountedAction()->getModalHeading());

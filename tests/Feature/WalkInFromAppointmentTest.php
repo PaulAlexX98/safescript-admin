@@ -50,9 +50,10 @@ class WalkInFromAppointmentTest extends TestCase
     }
 
     #[TestWith(['create'])]
+    #[TestWith(['create', true])]
     #[TestWith(['consultation'])]
     #[TestWith(['consultation_failure'])]
-    public function test_an_appointment_prefills_and_links_to_only_one_walk_in_order(string $flow): void
+    public function test_an_appointment_prefills_and_links_to_only_one_walk_in_order(string $flow, bool $selectPatient = false): void
     {
         $this->travelTo(now('UTC')->setDate(2026, 7, 10)->setTime(8, 0));
         $this->createTables();
@@ -91,6 +92,17 @@ class WalkInFromAppointmentTest extends TestCase
             ->assertSet('data.appointment_notes', 'Bring the appointment letter.');
         $this->assertSame('Blood test panel', array_values($form->get('data.items'))[0]['name']);
 
+        if ($selectPatient) {
+            $userId = DB::table('users')->insertGetId(['email' => 'patient@example.test']);
+            $patientId = DB::table('patients')->insertGetId([
+                'user_id' => $userId,
+                'first_name' => 'Test',
+                'last_name' => 'Patient',
+                'email' => 'patient@example.test',
+            ]);
+            $form->set('data.patient_id', $patientId);
+        }
+
         if ($flow === 'create') {
             $form->call('create')->assertHasNoErrors()->assertRedirect(WalkInResource::getUrl('index'));
         } else {
@@ -125,6 +137,8 @@ class WalkInFromAppointmentTest extends TestCase
         $appointment->refresh();
 
         $this->assertSame($order->id, $appointment->order_id);
+        $this->assertMatchesRegularExpression($selectPatient ? '/^PCWR[0-9]{6}$/' : '/^PCWN[0-9]{6}$/', $order->reference);
+        $this->assertSame($selectPatient ? 'reorder' : 'new', $order->meta['type']);
         $this->assertSame($order->reference, $appointment->order_reference);
         $this->assertSame('2026-07-10 09:45:00', $appointment->getRawOriginal('end_at'));
         $this->assertSame('2026-07-10T09:00:00+00:00', $order->meta['appointment_at']);

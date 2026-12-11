@@ -141,11 +141,25 @@ class ZoomMeetingService
         }
 
         $topic = 'Weight management consultation';
-        if ($patientName !== '') {
-            $topic .= ' for ' . $patientName;
-        }
-        if ($order && $order->reference) {
-            $topic .= ' (' . $order->reference . ')';
+        $service = strtolower(trim((string) (data_get($order?->meta, 'service_slug')
+            ?? $appointment->service_slug ?? $appointment->service ?? '')));
+        $reference = strtoupper(trim((string) ($order?->reference ?? $appointment->order_reference ?? '')));
+        $nhsLabel = match ($service) {
+            'pharmacy-first', 'nhs-pharmacy-first' => 'NHS Pharmacy First',
+            'nhs-contraception' => 'NHS Contraception',
+            default => null,
+        };
+        if ($nhsLabel || str_starts_with($reference, 'PNHS')) {
+            $patientName = $patientName ?: trim((string) $appointment->patient_name);
+            $details = trim($patientName . ' ' . $reference);
+            $topic = ($nhsLabel ?? 'NHS') . ($details !== '' ? ' - ' . $details : '');
+        } else {
+            if ($patientName !== '') {
+                $topic .= ' for ' . $patientName;
+            }
+            if ($order && $order->reference) {
+                $topic .= ' (' . $order->reference . ')';
+            }
         }
 
         $payload = [

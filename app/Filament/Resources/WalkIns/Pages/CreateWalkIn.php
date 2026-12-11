@@ -267,8 +267,7 @@ class CreateWalkIn extends CreateRecord
             }
         }
 
-        $prefix = $patientWasOriginallySelected ? 'PWMR' : 'PWMN';
-        $orderType = $prefix === 'PWMR' ? 'reorder' : 'new';
+        $orderType = $patientWasOriginallySelected ? 'reorder' : 'new';
 
         $gender = $data['gender'] ?? null;
         if (is_string($gender) && trim($gender) !== '') {
@@ -348,7 +347,7 @@ class CreateWalkIn extends CreateRecord
         $selectedProductName = $firstItem['name'] ?? null;
         $selectedProductVariation = $firstItem['variation'] ?? $firstItem['variations'] ?? $firstItem['optionLabel'] ?? null;
 
-        $reference = $this->generateReference($prefix);
+        $reference = $this->generateReference($orderType === 'reorder' ? 'PCWR' : 'PCWN');
 
         $meta = [
             'type' => $orderType,

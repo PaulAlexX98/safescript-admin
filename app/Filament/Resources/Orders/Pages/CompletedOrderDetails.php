@@ -8,6 +8,7 @@ use Throwable;
 use Carbon\Carbon;
 use App\Filament\Resources\GpContacts\GpContactResource;
 use App\Filament\Resources\Orders\CompletedOrderResource;
+use App\Filament\Resources\Orders\OrderDiscountRow;
 use App\Models\ConsultationFormResponse;
 use App\Models\ConsultationSession;
 use App\Models\GpContact;
@@ -1737,6 +1738,7 @@ class CompletedOrderDetails extends ViewRecord
         // Submitted forms collapsed so only latest per type is shown
         $forms = [];
         $formQuickActions = [];
+        $formUrl = null;
         if ($sessionId) {
             // Helper to resolve correct URL for form actions (plural or singular)
             $formUrl = function (int|string $sessionId, int|string $formId, string $action = 'view'): string {
@@ -2129,9 +2131,9 @@ class CompletedOrderDetails extends ViewRecord
                 ])
                 ->columnSpanFull(),
 
-            // Row 2: Items
-            Section::make('Items')
-                ->extraAttributes(['class' => 'bg-transparent shadow-none ring-0 border-0'])
+            Section::make($items ? 'Products ('.count($items).')' : 'Products')
+                ->collapsible()
+                ->collapsed(false)
                 ->schema([
                     RepeatableEntry::make('products')
                         ->hiddenLabel()
@@ -2321,6 +2323,7 @@ class CompletedOrderDetails extends ViewRecord
                         ])
                         ->columnSpanFull(),
 
+                    OrderDiscountRow::make(),
                     Grid::make(12)
                         ->columnSpanFull()
                         ->schema([
@@ -2334,6 +2337,10 @@ class CompletedOrderDetails extends ViewRecord
                                 ->label('')
                                 ->columnSpan(2)
                                 ->getStateUsing(function ($record) {
+                                    $discountedTotal = data_get($record, 'meta.checkout_discount.total_minor');
+                                    if (OrderDiscountRow::hasDiscount($record) && is_numeric($discountedTotal)) {
+                                        return (int) $discountedTotal;
+                                    }
                                     $meta = is_array($record->meta) ? $record->meta : (json_decode($record->meta ?? '[]', true) ?: []);
                                     $minor = data_get($meta, 'totalMinor')
                                           ?? data_get($meta, 'amountMinor')

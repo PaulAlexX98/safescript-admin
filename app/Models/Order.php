@@ -241,6 +241,12 @@ class Order extends Model
                 return;
             }
 
+            // Checkout owns these rows. A routine order save must not recreate a
+            // released hold or attach a payment under review to a different slot.
+            if (isset($meta['checkout_appointment_id']) || isset($meta['checkout_appointment_review'])) {
+                return;
+            }
+
             if (! empty($meta['manual_appointment_id']) && $order->isWalkIn()) {
                 // The walk-in creation flow links the existing appointment itself.
                 return;

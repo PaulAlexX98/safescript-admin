@@ -7,6 +7,7 @@ use App\Filament\Resources\Scheduling\Schedules\Pages\EditSchedule;
 use App\Models\Schedule;
 use App\Models\Service;
 use App\Models\User;
+use Carbon\CarbonImmutable;
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
 use Livewire\Livewire;
@@ -28,6 +29,7 @@ class ScheduleBulkOverridesTest extends TestCase
 
         Filament::setCurrentPanel(Filament::getPanel('admin'));
         $this->actingAs((new User)->forceFill(['id' => 42, 'is_staff' => true]));
+        $this->travelTo(CarbonImmutable::parse('2026-11-30 12:00:00', 'UTC'));
     }
 
     public function test_bulk_date_overrides_can_be_saved_alongside_existing_overrides(): void
@@ -110,5 +112,35 @@ class ScheduleBulkOverridesTest extends TestCase
         $this->assertSame(['thyroid-test', 'vitamin-d-test'], $schedule->fresh()->selectedServiceSlugs());
         $this->assertFalse(AppointmentResource::appointmentSlotHasCapacityForStartAt('2026-11-30 09:00:00', 'thyroid-test'));
         $this->assertTrue(AppointmentResource::appointmentSlotHasCapacityForStartAt('2026-11-30 09:00:00', 'vitamin-d-test'));
+    }
+
+    public function test_past_overrides_are_hidden_and_preserved_when_saving(): void
+    {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01 23:30:00', 'UTC'));
+
+        $pastOverride = ['date' => '2026-07-01', 'open' => false, 'reason' => 'Past closure'];
+        $schedule = Schedule::create([
+            'name' => 'Main clinic',
+            'timezone' => 'Europe/London',
+            'week' => [['day' => 'mon', 'open' => true, 'start' => '09:00', 'end' => '17:00']],
+            'overrides' => [
+                $pastOverride,
+                ['date' => '2026-07-02', 'open' => false, 'reason' => 'Today closure'],
+                ['date' => '2026-07-03', 'open' => false, 'reason' => 'Upcoming closure'],
+            ],
+        ]);
+
+        Livewire::test(EditSchedule::class, ['record' => $schedule->getKey()])
+            ->assertDontSee('Past closure')
+            ->assertSee('Today closure')
+            ->assertSee('Upcoming closure')
+            ->set('data.name', 'Renamed clinic')
+            ->call('save')
+            ->assertHasNoErrors();
+
+        $saved = $schedule->fresh();
+        $this->assertSame('Renamed clinic', $saved->name);
+        $this->assertSame(['2026-07-01', '2026-07-02', '2026-07-03'], array_column($saved->overrides, 'date'));
+        $this->assertSame($pastOverride, $saved->overrides[0]);
     }
 }
